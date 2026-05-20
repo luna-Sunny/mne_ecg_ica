@@ -1,0 +1,384 @@
+# mne_ecg_ica/detector.py
+
+import mne
+import numpy as np
+from scipy.signal import find_peaks
+from scipy.stats import zscore
+import warnings
+import time
+
+warnings.filterwarnings('ignore')
+
+
+class EnhancedECGComponentDetector:
+    """Enhanced ECG component detector for ICA."""
+
+    def __init__(self):
+        self.optimal_params = {
+            'heart_rate_range': (40, 120),
+            'min_peaks': 8,
+            'peak_distance_coef': 0.6,
+            'periodicity_band': (0.8, 2.5),
+            'morphology_threshold': 2.0,
+            'analysis_start': 120,
+            'analysis_end': 300,
+            'max_peaks_hr': 50,
+            'max_peaks_morph': 30,
+        }
+        self.feature_weights = {
+            'heart_rate_consistency': 0.35,
+            'periodicity_strength': 0.30,
+            'morphology_quality': 0.20,
+            'temporal_stability': 0.15
+        }
+
+    def detect_ecg_component(self, ica, raw):
+        start_time = time.time()
+        self._enhanced_validate_no_ecg_usage(raw, ica)
+        print("\n1. 执行多特征分析...")
+        component_results = self._analyze_all_components(ica, raw)
+        print("\n2. 智能决策...")
+        final_component = self._intelligent_decision(component_results)
+        total_time = time.time() - start_time
+        print(f"\n⏱️ 总运行时间: {total_time:.2f}秒")
+        self._display_final_result(final_component, component_results)
+        return final_component
+
+    def get_component_rankings(self, ica, raw):
+        results = self._analyze_all_components(ica, raw)
+        return sorted(results, key=lambda x: x['composite_score'], reverse=True)
+
+    def _enhanced_validate_no_ecg_usage(self, raw, ica):
+        ecg_picks = mne.pick_types(raw.info, ecg=True)
+        if len(ecg_picks) > 0:
+            ecg_ch_names = [raw.ch_names[i] for i in ecg_picks]
+            print(f"⚠️ 数据包含ECG通道: {ecg_ch_names} - 算法将完全忽略")
+        else:
+            print("✅ 数据中未发现ECG通道")
+
+    def _analyze_all_components(self, ica, raw):
+        n_components = ica.n_components_
+        component_results = []
+        sources = ica.get_sources(raw)
+        sfreq = raw.info['sfreq']
+        total_samples = len(raw.times)
+        start_idx = int(self.optimal_params['analysis_start'] * sfreq)
+        end_idx = min(int(self.optimal_params['analysis_end'] * sfreq), total_samples)
+        if start_idx >= total_samples or start_idx >= end_idx:
+            return []
+        analysis_slice = slice(start_idx, end_idx)
+        print(f"📊 分析 {n_components} 个ICA成分...")
+        for comp_idx in range(n_components):
+            comp_data = sources.get_data(picks=[comp_idx], start=analysis_slice.start, stop=analysis_slice.stop)[0]
+            features = self._extract_comprehensive_features(comp_data, sfreq)
+            composite_score = self._compute_composite_score(features)
+            component_results.append({
+                'component_index': comp_idx,
+                'composite_score': composite_score,
+                'features': features,
+                'heart_rate': features.get('estimated_heart_rate', 0)
+            })
+        return component_results
+
+    def _extract_comprehensive_features(self, comp_data, sfreq):
+        features = {}
+        try:
+            z_data = zscore(comp_data)
+            hr_features = self._extract_heart_rate_features(z_data, sfreq)
+            features.update(hr_features)
+            periodicity_features = self._extract_periodicity_features(comp_data, sfreq)
+            features.update(periodicity_features)
+            morphology_features = self._extract_morphology_features(z_data, sfreq)
+            features.update(morphology_features)
+            stability_features = self._extract_stability_features(comp_data, sfreq)
+            features.update(stability_features)
+        except Exception as e:
+            print(f"⚠️ 特征提取失败: {e}")
+            for key in ['heart_rate_consistency', 'periodicity_strength', 'morphology_quality', 'temporal_stability']:
+                features[key] = 0.0
+            features['estimated_heart_rate'] = 0
+        return features
+
+    def _extract_heart_rate_features(self, z_data, sfreq):
+        features = {}
+        try:
+            min_distance = int(sfreq * self.optimal_params['peak_distance_coef'])
+            peaks, _ = find_peaks(
+                np.abs(z_data),
+                height=self.optimal_params['morphology_threshold'],
+                distance=min_distance,
+                prominence=0.7
+            )
+            if len(peaks) < self.optimal_params['min_peaks']:
+                features['heart_rate_consistency'] = 0.0
+                features['estimated_heart_rate'] = 0
+                return features
+            if len(peaks) > self.optimal_params['max_peaks_hr']:
+                peaks = peaks[:self.optimal_params['max_peaks_hr']]
+            peak_intervals = np.diff(peaks) / sfreq
+            heart_rates = 60 / peak_intervals
+            hr_min, hr_max = self.optimal_params['heart_rate_range']
+            valid_hr_mask = (heart_rates >= hr_min) & (heart_rates <= hr_max)
+            valid_ratio = np.mean(valid_hr_mask)
+            if valid_ratio < 0.6:
+                features['heart_rate_consistency'] = 0.0
+                features['estimated_heart_rate'] = 0
+                return features
+            valid_intervals = peak_intervals[valid_hr_mask]
+            if len(valid_intervals) > 1:
+                cv = np.std(valid_intervals) / np.mean(valid_intervals)
+                consistency = 1.0 / (1.0 + cv * 2)
+            else:
+                consistency = 0.0
+            valid_heart_rates = heart_rates[valid_hr_mask]
+            estimated_hr = np.median(valid_heart_rates) if len(valid_heart_rates) > 0 else 0
+            features['heart_rate_consistency'] = valid_ratio * consistency
+            features['estimated_heart_rate'] = estimated_hr
+            features['peak_count'] = len(peaks)
+        except Exception:
+            features['heart_rate_consistency'] = 0.0
+            features['estimated_heart_rate'] = 0
+        return features
+
+    def _extract_periodicity_features(self, comp_data, sfreq):
+        features = {}
+        try:
+            max_samples = min(len(comp_data), int(sfreq * 30))
+            data_segment = comp_data[:max_samples]
+            autocorr = self._fast_autocorr(data_segment)
+            if len(autocorr) < 10:
+                features['periodicity_strength'] = 0.0
+                return features
+            low_freq, high_freq = self.optimal_params['periodicity_band']
+            search_start = int(sfreq / high_freq)
+            search_end = int(sfreq / low_freq)
+            if search_start >= len(autocorr):
+                features['periodicity_strength'] = 0.0
+                return features
+            search_end = min(search_end, len(autocorr))
+            autocorr_segment = autocorr[search_start:search_end]
+            if len(autocorr_segment) == 0:
+                features['periodicity_strength'] = 0.0
+                return features
+            peaks, properties = find_peaks(
+                autocorr_segment,
+                height=np.std(autocorr_segment) * 0.3,
+                distance=int(sfreq * 0.25)
+            )
+            if len(peaks) < 2:
+                features['periodicity_strength'] = 0.0
+                return features
+            peak_heights = properties['peak_heights']
+            avg_height = np.mean(peak_heights)
+            peak_intervals = np.diff(peaks) / sfreq
+            valid_intervals = [iv for iv in peak_intervals if 0.5 <= iv <= 1.5]
+            if len(valid_intervals) > 0:
+                interval_consistency = 1.0 - (np.std(valid_intervals) / np.mean(valid_intervals))
+                interval_consistency = max(0.0, interval_consistency)
+            else:
+                interval_consistency = 0.0
+            periodicity_score = 0.6 * min(avg_height, 1.0) + 0.4 * interval_consistency
+            features['periodicity_strength'] = min(1.0, periodicity_score)
+        except Exception:
+            features['periodicity_strength'] = 0.0
+        return features
+
+    def _extract_morphology_features(self, z_data, sfreq):
+        features = {}
+        try:
+            min_distance = int(sfreq * self.optimal_params['peak_distance_coef'])
+            peaks, _ = find_peaks(
+                np.abs(z_data),
+                height=self.optimal_params['morphology_threshold'],
+                distance=min_distance,
+                prominence=0.6
+            )
+            if len(peaks) < 5:
+                features['morphology_quality'] = 0.0
+                return features
+            if len(peaks) > self.optimal_params['max_peaks_morph']:
+                peaks = peaks[:self.optimal_params['max_peaks_morph']]
+            peak_heights = np.abs(z_data[peaks])
+            baseline_noise = np.std(z_data)
+            if baseline_noise > 0:
+                snr = np.mean(peak_heights) / baseline_noise
+                snr_score = min(1.0, snr / 3.0)
+            else:
+                snr_score = 0.0
+            height_consistency = 1.0 - (np.std(peak_heights) / (np.mean(peak_heights) + 1e-8))
+            height_consistency = max(0.0, height_consistency)
+            kurtosis_val = np.mean(z_data**4) - 3
+            kurtosis_score = min(1.0, kurtosis_val / 20.0)
+            morphology_score = 0.5 * snr_score + 0.3 * height_consistency + 0.2 * kurtosis_score
+            features['morphology_quality'] = min(1.0, morphology_score)
+        except Exception:
+            features['morphology_quality'] = 0.0
+        return features
+
+    def _extract_stability_features(self, comp_data, sfreq):
+        features = {}
+        try:
+            half_point = len(comp_data) // 2
+            first_half = comp_data[:half_point]
+            second_half = comp_data[half_point:]
+            if len(first_half) < int(sfreq * 10) or len(second_half) < int(sfreq * 10):
+                features['temporal_stability'] = 0.5
+                return features
+            first_features = self._extract_heart_rate_features(zscore(first_half), sfreq)
+            second_features = self._extract_heart_rate_features(zscore(second_half), sfreq)
+            hr_consistency_1 = first_features.get('heart_rate_consistency', 0)
+            hr_consistency_2 = second_features.get('heart_rate_consistency', 0)
+            stability = 1.0 - abs(hr_consistency_1 - hr_consistency_2)
+            features['temporal_stability'] = max(0.0, stability)
+        except Exception:
+            features['temporal_stability'] = 0.5
+        return features
+
+    def _fast_autocorr(self, x):
+        n = len(x)
+        if n < 100:
+            return np.array([0.0])
+        if n > 2000:
+            step = n // 2000
+            x = x[::step]
+            n = len(x)
+        x = x - np.mean(x)
+        autocorr = np.correlate(x, x, mode='same')
+        return autocorr[n//2:]
+
+    def _compute_composite_score(self, features):
+        score = 0.0
+        for feature_name, weight in self.feature_weights.items():
+            score += weight * features.get(feature_name, 0.0)
+        return min(1.0, score)
+
+    def _intelligent_decision(self, component_results):
+        if not component_results:
+            return None
+        sorted_components = sorted(component_results, key=lambda x: x['composite_score'], reverse=True)
+        print("\n📊 候选成分分析:")
+        for i, comp in enumerate(sorted_components[:5]):
+            comp_idx = comp['component_index']
+            features = comp['features']
+            print(f"  {i+1}. 成分 {comp_idx}: 总分 {comp['composite_score']:.3f}, 心率 {comp['heart_rate']:.1f} BPM")
+            print(f"     心率一致性: {features.get('heart_rate_consistency',0):.3f}, "
+                  f"周期性: {features.get('periodicity_strength',0):.3f}, "
+                  f"形态质量: {features.get('morphology_quality',0):.3f}")
+        best_component = sorted_components[0]
+        best_idx = best_component['component_index']
+        best_score = best_component['composite_score']
+        if best_score < 0.3:
+            print("⚠️ 警告: 最佳成分得分较低，可能没有明显的心电成分")
+        high_score_components = [comp for comp in sorted_components
+                                 if comp['composite_score'] > best_score - 0.1]
+        if len(high_score_components) > 1:
+            print(f"⚠️ 注意: 有 {len(high_score_components)} 个成分得分相近")
+            best_hr_consistency = -1
+            best_hr_component = best_idx
+            for comp in high_score_components:
+                hr_consistency = comp['features'].get('heart_rate_consistency', 0)
+                if hr_consistency > best_hr_consistency:
+                    best_hr_consistency = hr_consistency
+                    best_hr_component = comp['component_index']
+            if best_hr_component != best_idx:
+                print(f"🎯 基于心率一致性优化选择: 成分 {best_hr_component}")
+                best_idx = best_hr_component
+        return best_idx
+
+    def _display_final_result(self, final_component, component_results):
+        print("\n" + "=" * 70)
+        print("🎉 检测完成!")
+        print("=" * 70)
+        if final_component is None:
+            print("❌ 未找到可靠的心电成分")
+            return
+        final_info = next((comp for comp in component_results if comp['component_index'] == final_component), None)
+        if final_info:
+            score = final_info['composite_score']
+            hr = final_info['heart_rate']
+            features = final_info['features']
+            print(f"✅ 最终心电成分: {final_component}")
+            print(f"📊 综合得分: {score:.3f}")
+            print(f"❤️ 估计心率: {hr:.1f} BPM")
+            print(f"📈 特征详情:")
+            print(f"   心率一致性: {features.get('heart_rate_consistency',0):.3f}")
+            print(f"   周期性强度: {features.get('periodicity_strength',0):.3f}")
+            print(f"   形态质量: {features.get('morphology_quality',0):.3f}")
+            print(f"   时间稳定性: {features.get('temporal_stability',0):.3f}")
+            confidence = "高" if score >= 0.6 else ("中" if score >= 0.4 else "低")
+            print(f"🎯 置信度: {confidence}")
+        else:
+            print(f"✅ 最终心电成分: {final_component}")
+
+
+def compute_ecg_gfp_and_times(ica, raw, ecg_idx):
+    if 'ECG_ica' in raw.ch_names:
+        raw.drop_channels(['ECG_ica'])
+
+    ecg_sources = ica.get_sources(raw).get_data(picks=[ecg_idx])[0]
+    ecg_info = mne.create_info(['ECG_ica'], raw.info['sfreq'], ch_types=['ecg'])
+    ecg_info['dev_head_t'] = raw.info['dev_head_t']
+    raw_ecg = mne.io.RawArray(ecg_sources[np.newaxis, :], ecg_info, verbose=False)
+    raw.add_channels([raw_ecg], force_update_info=True)
+
+    ecg_events, _, _ = mne.preprocessing.find_ecg_events(
+        raw, ch_name='ECG_ica', event_id=999, verbose=False
+    )
+
+    tmin, tmax = -0.2, 0.4
+    epochs = mne.Epochs(
+        raw, ecg_events, event_id=999, tmin=tmin, tmax=tmax,
+        baseline=(None, 0), preload=True, picks='meg', verbose=False
+    )
+    evoked = epochs.average()
+
+    data = evoked.data * 1e15
+    gfp = np.std(data, axis=0, ddof=1)
+    times = evoked.times
+
+    return times, gfp
+
+
+def classify_gfp(times, gfp):
+    eps = 1e-12
+    max_gfp = np.max(gfp)
+    min_gfp = np.min(gfp)
+    ratio = max_gfp / (min_gfp + eps)
+    log10_ratio = np.log10(ratio)
+    category = 1 if log10_ratio > 0.7 else 2
+    return category, log10_ratio
+
+
+def automated_ecg_component_detection(ica, raw):
+    print("=" * 80)
+    print("🏁 全自动心电成分检测开始")
+    print("=" * 80)
+
+    detector = EnhancedECGComponentDetector()
+    ranked_components = detector.get_component_rankings(ica, raw)
+
+    if not ranked_components:
+        print("❌ 未分析到任何成分，检测失败。")
+        return None
+
+    top_candidates = ranked_components[:min(5, len(ranked_components))]
+    print(f"\n📊 前 {len(top_candidates)} 个候选成分（按得分从高到低）:")
+    for i, comp in enumerate(top_candidates):
+        print(f"  {i+1}. 成分 {comp['component_index']}: 得分 {comp['composite_score']:.3f}")
+
+    for idx, comp_info in enumerate(top_candidates):
+        comp_idx = comp_info['component_index']
+        times, gfp = compute_ecg_gfp_and_times(ica, raw, comp_idx)
+        category, log_ratio = classify_gfp(times, gfp)
+
+        if category == 1:
+            print(f"🔍 尝试候选成分 {idx+1}/{len(top_candidates)}: 成分 {comp_idx}  对数比值 = {log_ratio:.4f} > 0.7, 确认为心电成分")
+            print(f"✅ ECG_ica 通道已建立")
+            return comp_idx
+        else:
+            print(f"🔍 尝试候选成分 {idx+1}/{len(top_candidates)}: 成分 {comp_idx}  对数比值 = {log_ratio:.4f} < 0.7, 排除")
+
+    print("\n❌ 所有候选成分均未通过GFP检验，检测失败")
+    if 'ECG_ica' in raw.ch_names:
+        raw.drop_channels(['ECG_ica'])
+    return None

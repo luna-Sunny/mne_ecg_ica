@@ -1,0 +1,45 @@
+import argparse
+import mne
+import numpy as np
+from mne.preprocessing import ICA
+from mne_ecg_ica import automated_ecg_component_detection
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Automated ECG ICA component detection for MEG data."
+    )
+    parser.add_argument("file_path", type=str, help="Path to the raw FIF file.")
+    parser.add_argument("--l-freq", type=float, default=1.0, help="High-pass filter (default: 1 Hz)")
+    parser.add_argument("--h-freq", type=float, default=40.0, help="Low-pass filter (default: 40 Hz)")
+    parser.add_argument("--notch", action="store_true", help="Apply notch filter for power line noise")
+    parser.add_argument("--n-components", type=float, default=0.97, help="ICA variance explained (default: 0.97)")
+    parser.add_argument("--ica-method", type=str, default="fastica", help="ICA method (fastica, picard, infomax)")
+    parser.add_argument("--random-state", type=int, default=97, help="Random state for ICA")
+    parser.add_argument("--max-iter", type=int, default=800, help="Max iterations for ICA")
+    parser.add_argument("--save", action="store_true", help="Save raw data with ECG_ica channel (overwrites original)")
+    args = parser.parse_args()
+
+    # Load and preprocess
+    raw = mne.io.read_raw_fif(args.file_path, preload=True)
+    raw.filter(args.l_freq, args.h_freq)
+    if args.notch:
+        raw.notch_filter(np.arange(50, 251, 50))
+
+    # ICA
+    picks = mne.pick_types(raw.info, meg=True, ecg=False, eeg=False, eog=False, stim=False, exclude='bads')
+    ica = ICA(n_components=args.n_components, method=args.ica_method,
+              random_state=args.random_state, max_iter=args.max_iter)
+    ica.fit(raw, picks=picks)
+    print(f"ICA components: {ica.n_components_}")
+
+    # Detect ECG
+    ecg_idx = automated_ecg_component_detection(ica, raw)
+
+    if ecg_idx is not None and args.save:
+        raw.save(args.file_path, overwrite=True)
+        print("✅ Raw data saved with ECG_ica channel.")
+    elif ecg_idx is None:
+        print("❌ No ECG component found. Raw data not saved.")
+
+if __name__ == "__main__":
+    main()

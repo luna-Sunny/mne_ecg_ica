@@ -1,0 +1,35 @@
+from setuptools import setup, find_packages
+
+with open("README.md", "r", encoding="utf-8") as f:
+    long_description = f.read()
+
+setup(
+    name="mne-ecg-ica",                     # 安装时的名称，建议用短横线
+    version="0.1.0",                        # 版本号
+    description="Automated ECG component detection from MEG/EEG ICA decomposition",
+    long_description=long_description,
+    long_description_content_type="text/markdown",
+    author="sunny luna",               
+    author_email="sailingyjy@163.com",      
+    url="https://github.com/你的用户名/mne_ecg_ica",  # 仓库地址
+    packages=find_packages(),
+    install_requires=[
+        "mne>=1.0",
+        "numpy",
+        "scipy",
+        "matplotlib",
+    ],
+    entry_points={
+        "console_scripts": [
+            "mne-ecg-ica=mne_ecg_ica.cli:main",   # 命令行命令名 = 包.模块:函数
+        ],
+    },
+    classifiers=[
+        "Programming Language :: Python :: 3",
+        "License :: OSI Approved :: MIT License",
+        "Operating System :: OS Independent",
+        "Intended Audience :: Science/Research",
+        "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    ],
+    python_requires=">=3.8",
+)
